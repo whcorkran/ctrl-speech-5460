@@ -6,6 +6,8 @@ processed_data
 *.tar.gz
 *.wav
 
+# reference
+papers
 CLAUDE.md
 
 # Byte-compiled / optimized / DLL files

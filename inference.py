@@ -3,14 +3,17 @@ ControlSpeech + Mamba TTS Inference Script
 
 Based on ControlSpeech paper (arXiv:2406.01205) with Mamba decoder (MAVE architecture).
 
-Inference Pipeline:
+Inference Pipeline (ControlSpeech requires all three inputs):
 1. Text → Phonemes → TextEncoder → text_hidden
 2. Style text → SMSD → style_emb
-3. Voice prompt → FACodecEncoder → voice_codec + ref_hidden
+3. Voice prompt → FACodecEncoder → voice_codec + ref_hidden (REQUIRED for timbre cloning)
 4. DurationPredictor → durations
 5. StyleConditioningPipeline → styled_frames
 6. MambaTTSDecoder (autoregressive) → codec tokens
 7. FACodecDecoder → audio waveform
+
+Note: ControlSpeech requires a voice prompt for inference. The model was trained
+with voice_codec always present, so voice cloning is a core feature.
 """
 
 import argparse
@@ -262,7 +265,7 @@ class ControlSpeechInference:
         self,
         text: str,
         style_text: str,
-        voice_audio_path: Optional[str] = None,
+        voice_audio_path: str,
         max_length: int = 2048,
         temperature: float = 1.0,
         top_k: Optional[int] = None,
@@ -277,7 +280,7 @@ class ControlSpeechInference:
         Args:
             text: Content text to synthesize
             style_text: Style description (e.g., "speak in a fast and energetic voice")
-            voice_audio_path: Optional path to reference audio for voice cloning
+            voice_audio_path: Path to reference audio for voice cloning (REQUIRED)
             max_length: Maximum number of tokens to generate (Q*T)
             temperature: Sampling temperature (1.0 = no scaling)
             top_k: Top-k sampling (None = disabled)
@@ -286,6 +289,12 @@ class ControlSpeechInference:
         Returns:
             codec_tokens: (1, T, 6) generated codec tokens
         """
+        if voice_audio_path is None:
+            raise ValueError(
+                "voice_audio_path is REQUIRED. ControlSpeech requires a voice prompt "
+                "for timbre cloning. The model was trained with voice prompts always present."
+            )
+        
         with torch.no_grad():
             # 1. Text → Phonemes → TextEncoder
             phoneme_ids, _ = self.text_to_phonemes(text)
@@ -313,12 +322,11 @@ class ControlSpeechInference:
                 < frame_lengths[:, None]
             )
             
-            # 5. Voice prompt encoding (optional)
-            ref_hidden = None
-            ref_mask = None
-            if voice_audio_path:
-                _, ref_hidden = self.encode_voice_prompt(voice_audio_path)
-                ref_mask = torch.ones(1, ref_hidden.shape[1], dtype=torch.bool, device=self.device)
+            # 5. Voice prompt encoding (REQUIRED for ControlSpeech)
+            # ControlSpeech architecture requires voice prompt for timbre cloning
+            # The model was trained with voice_codec always present
+            _, ref_hidden = self.encode_voice_prompt(voice_audio_path)
+            ref_mask = torch.ones(1, ref_hidden.shape[1], dtype=torch.bool, device=self.device)
             
             # 6. Autoregressive generation with Mamba decoder
             # The decoder generates flattened tokens: (B, Q*T) where Q=6, T=time steps
@@ -489,7 +497,7 @@ class ControlSpeechInference:
         self,
         text: str,
         style_text: str,
-        voice_audio_path: Optional[str] = None,
+        voice_audio_path: str,
         output_path: Optional[str] = None,
         max_length: int = 2048,
         temperature: float = 1.0,
@@ -503,7 +511,7 @@ class ControlSpeechInference:
         Args:
             text: Content text to synthesize
             style_text: Style description
-            voice_audio_path: Optional reference audio for voice cloning
+            voice_audio_path: Reference audio for voice cloning (REQUIRED)
             output_path: Optional path to save audio file
             max_length: Maximum tokens to generate
             temperature: Sampling temperature
@@ -516,8 +524,7 @@ class ControlSpeechInference:
         """
         print(f"\nSynthesizing: '{text}'")
         print(f"Style: '{style_text}'")
-        if voice_audio_path:
-            print(f"Voice prompt: {voice_audio_path}")
+        print(f"Voice prompt: {voice_audio_path}")
         
         # Generate codec tokens
         print("Generating codec tokens...")
@@ -591,8 +598,8 @@ def main():
     parser.add_argument(
         "--voice",
         type=str,
-        default=None,
-        help="Path to reference audio file for voice cloning (optional)",
+        required=True,
+        help="Path to reference audio file for voice cloning (REQUIRED - ControlSpeech requires voice prompt)",
     )
     parser.add_argument(
         "--output",

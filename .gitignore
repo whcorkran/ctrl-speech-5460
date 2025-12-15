@@ -1,10 +1,13 @@
 # lib generated with setup.sh
-lib
+# lib
 # data and big files downloaded
 VccmDataset
 processed_data
 *.tar.gz
 *.wav
+!test_preprocessed.wav
+
+lib
 
 # reference
 papers

@@ -226,7 +226,7 @@ class ControlSpeechInference:
         
         return phoneme_ids, ph_str
     
-    def encode_voice_prompt(self, voice_audio_path: str) -> Tuple[torch.Tensor, torch.Tensor]:
+    def encode_voice_prompt(self, voice_audio_path: str) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """
         Encode voice prompt audio to codec tokens and embeddings.
         
@@ -239,7 +239,7 @@ class ControlSpeechInference:
             - ref_hidden: (1, Q*T_ref, d_model) embedded reference for decoder
         """
         # Encode with FACodec
-        codec_tokens, _ = self.facodec.encode(voice_audio_path)  # (1, T, 6)
+        codec_tokens, spk_embs = self.facodec.encode(voice_audio_path)  # (1, T, 6), (1, 512)
         
         # Convert to format expected by decoder
         voice_tokens_3d = codec_tokens.permute(0, 2, 1).long()  # (1, 6, T)
@@ -259,7 +259,10 @@ class ControlSpeechInference:
         qemb = self.decoder.quant_embed(quant_ids)
         ref_hidden = tok + pos + qemb  # (B, Q*T_ref, d_model)
         
-        return codec_tokens, ref_hidden
+        # Cache speaker embedding for decoding
+        self._last_speaker_embedding = spk_embs.to(self.device)
+        
+        return codec_tokens, ref_hidden, spk_embs
     
     def generate_codec_tokens(
         self,
@@ -325,7 +328,7 @@ class ControlSpeechInference:
             # 5. Voice prompt encoding (REQUIRED for ControlSpeech)
             # ControlSpeech architecture requires voice prompt for timbre cloning
             # The model was trained with voice_codec always present
-            _, ref_hidden = self.encode_voice_prompt(voice_audio_path)
+            _, ref_hidden, _ = self.encode_voice_prompt(voice_audio_path)
             ref_mask = torch.ones(1, ref_hidden.shape[1], dtype=torch.bool, device=self.device)
             
             # 6. Autoregressive generation with Mamba decoder
@@ -462,36 +465,18 @@ class ControlSpeechInference:
             # Look up embeddings from codebooks
             # FACodec V2 has separate codebooks for prosody, content, and residual
             # We need to access the decoder's codebook lookup methods
+            vq_id = vq_id.long().to(self.device)  # (6, 1, T) in FACodec order
             
-            # For now, we'll use a workaround: create dummy encoder output
-            # and use the decoder's forward pass with our tokens
-            # This requires modifying the decoder's forward to accept pre-computed tokens
+            # Speaker embedding is required for decoding; it was cached during encode_voice_prompt
+            if not hasattr(self, "_last_speaker_embedding"):
+                raise ValueError("Speaker embedding missing. Call encode_voice_prompt before decoding.")
+            spk = self._last_speaker_embedding.to(self.device)
             
-            # Alternative: use the decoder's decode method if available
-            # Check if decoder has a decode method that takes tokens directly
-            if hasattr(decoder, 'decode'):
-                # Direct decode method
-                audio = decoder.decode(vq_id)
-                return audio.squeeze().cpu().numpy()
+            # Use decoder's vq2emb to get quantized embeddings, then run inference to waveform
+            quantized = decoder.vq2emb(vq_id, use_residual=True)          # (B, d, T)
+            audio = decoder.inference(quantized, speaker_embedding=spk)   # (B, 1, T_samples)
             
-            # Otherwise, we need to reconstruct encoder output from tokens
-            # This is complex and requires access to the codebook embeddings
-            # For a complete implementation, we would:
-            # 1. Look up each token in its respective codebook
-            # 2. Get quantized embeddings
-            # 3. Use decoder to convert embeddings to audio
-            
-            # Simplified approach: use decoder's internal methods
-            # This is a placeholder - full implementation requires understanding
-            # FACodecDecoderV2's internal structure
-            
-            # For now, return a note that this needs implementation
-            raise NotImplementedError(
-                "FACodec decoding requires codebook lookup. "
-                "The decoder needs to convert discrete tokens to quantized embeddings "
-                "using FACodec's learned codebooks. Please implement this using "
-                "FACodecDecoderV2's codebook lookup methods."
-            )
+            return audio.squeeze().cpu().numpy()
     
     def synthesize(
         self,

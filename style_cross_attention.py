@@ -293,6 +293,22 @@ class StyleConditioningPipeline(nn.Module):
     
     This wraps all the cross-attention layers and length regulation
     into a single module for easy integration.
+    
+    IMPORTANT: The pipeline is split into two stages to allow duration prediction
+    to use style-conditioned features (per ControlSpeech paper):
+    
+    Stage 1: apply_style_to_text()
+        - Projects style embedding
+        - Applies first cross-attention (Text ⊗ Style)
+        - Returns styled_text for duration prediction
+    
+    Stage 2: apply_length_regulation() 
+        - Takes styled_text and predicted durations
+        - Applies length regulation (upsampling)
+        - Applies second cross-attention
+        - Returns styled_frames for decoder
+    
+    Or use forward() for the combined pipeline if durations are pre-computed.
     """
     def __init__(self, d_style=512, d_model=512, num_heads=8, dropout=0.1):
         """
@@ -314,6 +330,68 @@ class StyleConditioningPipeline(nn.Module):
         # Length regulator
         self.length_regulator = LengthRegulator()
     
+    def apply_style_to_text(
+        self,
+        text_hidden,
+        style_emb,
+        text_mask=None,
+    ):
+        """
+        Stage 1: Apply style conditioning to text (BEFORE duration prediction).
+        
+        Per ControlSpeech paper, duration predictor should see style-conditioned
+        features so that speaking rate can vary with style (fast/slow/excited/calm).
+        
+        Args:
+            text_hidden: (B, T_text, d_model) - from text encoder
+            style_emb: (B, d_style) - from SMSD
+            text_mask: (B, T_text) - text padding mask
+        
+        Returns:
+            styled_text: (B, T_text, d_model) - style-conditioned phoneme features
+            style_K: (B, 1, d_model) - cached for stage 2
+            style_V: (B, 1, d_model) - cached for stage 2
+        """
+        # 1. Project style to K, V
+        style_K, style_V = self.style_proj(style_emb)
+        
+        # 2. Cross-Attention #1: Text ⊗ Style
+        styled_text = self.cross_attn_1(text_hidden, style_K, style_V, text_mask)
+        
+        return styled_text, style_K, style_V
+    
+    def apply_length_regulation(
+        self,
+        styled_text,
+        durations,
+        style_K,
+        style_V,
+        max_frame_len=None,
+    ):
+        """
+        Stage 2: Apply length regulation and second cross-attention (AFTER duration prediction).
+        
+        Args:
+            styled_text: (B, T_text, d_model) - from apply_style_to_text()
+            durations: (B, T_text) - predicted durations from duration predictor
+            style_K: (B, 1, d_model) - from apply_style_to_text()
+            style_V: (B, 1, d_model) - from apply_style_to_text()
+            max_frame_len: Optional max length for frame-level features
+        
+        Returns:
+            styled_frames: (B, T_frame, d_model) - ready for codec generator
+            output_lengths: (B,) - actual frame lengths
+        """
+        # 3. Length Regulation (upsampling)
+        upsampled, output_lengths = self.length_regulator(
+            styled_text, durations, max_len=max_frame_len
+        )
+        
+        # 4. Cross-Attention #2: Upsampled ⊗ Style
+        styled_frames = self.cross_attn_2(upsampled, style_K, style_V)
+        
+        return styled_frames, output_lengths
+    
     def forward(
         self,
         text_hidden,
@@ -323,7 +401,13 @@ class StyleConditioningPipeline(nn.Module):
         max_frame_len=None,
     ):
         """
-        Full forward pass through style conditioning pipeline
+        Full forward pass through style conditioning pipeline.
+        
+        NOTE: This method does NOT allow duration predictor to use styled features.
+        For proper style-dependent duration prediction, use the two-stage API:
+            1. styled_text, style_K, style_V = apply_style_to_text(text_hidden, style_emb)
+            2. durations = duration_predictor(styled_text)  # Style affects duration!
+            3. styled_frames, lengths = apply_length_regulation(styled_text, durations, style_K, style_V)
         
         Args:
             text_hidden: (B, T_text, d_model) - from text encoder
@@ -338,19 +422,15 @@ class StyleConditioningPipeline(nn.Module):
             style_K: (B, 1, d_model) - for inspection/visualization
             style_V: (B, 1, d_model) - for inspection/visualization
         """
-        # 1. Project style to K, V
-        style_K, style_V = self.style_proj(style_emb)
-        
-        # 2. Cross-Attention #1: Text ⊗ Style
-        styled_text = self.cross_attn_1(text_hidden, style_K, style_V, text_mask)
-        
-        # 3. Length Regulation (upsampling)
-        upsampled, output_lengths = self.length_regulator(
-            styled_text, durations, max_len=max_frame_len
+        # Stage 1: Apply style to text
+        styled_text, style_K, style_V = self.apply_style_to_text(
+            text_hidden, style_emb, text_mask
         )
         
-        # 4. Cross-Attention #2: Upsampled ⊗ Style
-        styled_frames = self.cross_attn_2(upsampled, style_K, style_V)
+        # Stage 2: Length regulation and second cross-attention
+        styled_frames, output_lengths = self.apply_length_regulation(
+            styled_text, durations, style_K, style_V, max_frame_len
+        )
         
         return styled_frames, output_lengths, style_K, style_V
 

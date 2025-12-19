@@ -3,19 +3,26 @@
 
 # Training hyperparameters
 training:
-  batch_size: 24  # 24 per GPU × 4 GPUs = 96 effective batch
+  # Frame-based batching (per ControlSpeech paper Section E):
+  # "each batch accommodating 3500 frames of the discrete codec"
+  frame_batching: true  # Use frame-based batching (no padding waste)
+  max_frames_per_batch: 3500  # Per ControlSpeech paper
+  
+  # Legacy sample-based batching (only used if frame_batching: false or DDP)
+  batch_size: 16  # Fallback batch size if frame_batching disabled
+  
   gradient_accumulation_steps: 1  # No accumulation (simpler, warmup works correctly)
   max_steps: 16250  # ~6 epochs: 260k samples / 96 batch × 6 epochs
   
-  # Optimizer settings (from baseline configs)
-  lr: 0.0002  # 2e-4 (baseline PromptStyle)
-  betas: [0.8, 0.99]  # Changed from default [0.9, 0.999]
-  eps: 1.0e-9  # Changed from default 1e-8
+  # Optimizer settings (from ControlSpeech paper)
+  lr: 0.0005  # 5e-4 (ControlSpeech paper)
+  betas: [0.9, 0.95]  # ControlSpeech paper
+  eps: 1.0e-9
   weight_decay: 0.0
   
-  # Learning rate schedule
-  warmup_steps: 800  # Warmup period
-  lr_decay: 0.999875  # Exponential decay per step
+  # Learning rate schedule (warmup then constant, no decay)
+  warmup_steps: 800  # Warmup to peak LR
+  lr_decay: null  # No decay - constant LR after warmup
   
   # Gradient clipping
   clip_grad_norm: 1.0
@@ -23,7 +30,7 @@ training:
   # Loss weights (from ControlSpeech baseline)
   w_codec: 1.0  # Codec reconstruction (main loss)
   w_dur: 1.0  # Duration prediction (matches baseline)
-  w_smsd: 0.5  # Style mixture density loss
+  w_smsd: 1.0  # Style mixture density loss (matches paper: λ1=λ2=λ3=1)
   
   # Logging and Checkpointing
   log_interval: 50
@@ -74,7 +81,7 @@ model:
 # Data configuration - Uses PREPROCESSED tensors from processed_data/
 data:
   # Preprocessed data directory (from preprocess_parallel.py output)
-  processed_dir: "processed_data"
+  processed_dir: "processed_data_style_extractor"
   
   # MFA alignments directory (nested structure with TextGrid files)
   mfa_root: "VccmDataset/mfa_outputs"
@@ -85,9 +92,17 @@ data:
   # RAM caching: load ALL tensors into RAM at startup (uses ~16GB, eliminates disk I/O)
   cache_in_ram: true
   
+  # Limit samples for quick testing (set to null or remove for full dataset)
+  max_samples: null  # Use full dataset
+  
+  # Skip samples with nan emotion (reduces ~289K -> ~42K samples with actual emotions)
+  # These ~247K neutral samples from LibriTTS don't have emotion labels
+  # ENABLED: Use higher-quality labeled data, ~7 epochs with 16250 steps
+  skip_nan_emotion: true
+  
   # Data splits (train/val/test)
-  validation_split: 0.05  # 5% for validation (~14,450 samples)
-  test_split: 0.05  # 5% for test (~14,450 samples) - held out, not used during training
+  validation_split: 0.05  # 5% for validation
+  test_split: 0.05  # 5% for test - held out, not used during training
   
   # DataLoader settings
   num_workers: 4  # Balance between prefetching and overhead
@@ -96,7 +111,7 @@ data:
 
 # Paths
 paths:
-  phoneme_vocab: "phoneme_vocab.json"
+  phoneme_vocab: "phoneme_vocab_mfa.json"
   checkpoint_dir: "checkpoints"
   log_dir: "logs"
   output_dir: "outputs"

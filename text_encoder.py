@@ -13,14 +13,9 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 # Import FastSpeech2 components directly
-# Use minimal self-contained module to avoid import issues
-try:
-    from fastspeech2_minimal import get_sinusoid_encoding_table, FFTBlock, VariancePredictor
-except ImportError:
-    # Fallback to original lib imports (may have import issues)
-    from lib.FastSpeech2.transformer.Models import get_sinusoid_encoding_table
-    from lib.FastSpeech2.transformer.Layers import FFTBlock
-    from lib.FastSpeech2.model.modules import VariancePredictor
+from lib.FastSpeech2.transformer.Models import get_sinusoid_encoding_table
+from lib.FastSpeech2.transformer.Layers import FFTBlock
+from lib.FastSpeech2.model.modules import VariancePredictor
 
 
 class TextEncoder(nn.Module):

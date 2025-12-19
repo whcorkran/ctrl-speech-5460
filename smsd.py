@@ -251,13 +251,16 @@ class MDNHead(nn.Module):
             # Add noise perturbation
             sigma_raw = self.noise_net(sigma_raw)
             
-            # Ensure positive variance using softplus
+            # Softplus ensures σ > 0 (per ControlSpeech - no explicit min variance mentioned)
+            # The loss naturally regularizes σ: small σ → large loss (self-correcting)
+            # Small epsilon clamp only for numerical safety (prevent division by exactly 0)
+            EPS = 1e-6
             if self.variance_mode == "isotropic_across_clusters":
-                sigma = F.softplus(sigma_raw).squeeze(-1)  # (B,)
+                sigma = F.softplus(sigma_raw).squeeze(-1).clamp(min=EPS)  # (B,)
             elif self.variance_mode == "isotropic":
-                sigma = F.softplus(sigma_raw)  # (B, K)
+                sigma = F.softplus(sigma_raw).clamp(min=EPS)  # (B, K)
             else:  # diagonal
-                sigma = F.softplus(sigma_raw).view(B, self.num_mixtures, self.style_dim)  # (B, K, style_dim)
+                sigma = F.softplus(sigma_raw).view(B, self.num_mixtures, self.style_dim).clamp(min=EPS)  # (B, K, style_dim)
         else:  # fixed variance
             sigma = torch.ones(B, device=x.device) * 0.1
         
@@ -315,16 +318,16 @@ def mixture_nll_loss(y_true, pi, mu, sigma, variance_mode="isotropic_across_clus
     # log N(y | mu_k, sigma_k^2)
     
     if variance_mode == "isotropic_across_clusters":
-        # Single variance for all
+        # Single variance for all - per ControlSpeech paper Appendix K
+        # Simplified formula: LSMSD = −logsumexpk(log πk − ½ ||Ys' − μ(k) / σ||²)
+        # The log-det term (-d·log(σ)) is dropped because it's constant across all K
+        # components and factors out of logsumexp (doesn't affect component selection)
         variance = sigma.unsqueeze(-1).unsqueeze(-1) ** 2  # (B, 1, 1)
         diff = y_true_expanded - mu  # (B, K, d)
         
-        # log N(y | mu, sigma^2 I) = -d/2 log(2π) - d/2 log(sigma^2) - 1/(2sigma^2) ||y - mu||^2
-        log_prob_components = (
-            -0.5 * d * math.log(2 * math.pi)
-            - 0.5 * d * torch.log(sigma).unsqueeze(-1)  # (B, 1) -> broadcasts to (B, K)
-            - 0.5 * (diff ** 2).sum(dim=-1) / variance.squeeze(-1)  # (B, K)
-        )
+        # Simplified: only the Mahalanobis distance term
+        # This matches ControlSpeech Appendix K equation and avoids negative NLL
+        log_prob_components = -0.5 * (diff ** 2).sum(dim=-1) / variance.squeeze(-1)  # (B, K)
     
     elif variance_mode == "isotropic":
         # One variance per component
@@ -366,7 +369,7 @@ def mixture_nll_loss(y_true, pi, mu, sigma, variance_mode="isotropic_across_clus
     # LogSumExp for numerical stability
     log_prob_mixture = torch.logsumexp(log_weighted_probs, dim=1)  # (B,)
     
-    # Negative log-likelihood
+    # Negative log-likelihood (guaranteed ≥ 0 with simplified formula)
     nll = -log_prob_mixture.mean()
     
     return nll

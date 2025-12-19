@@ -129,30 +129,40 @@ class MambaTTSDecoder(nn.Module):
         self.norm_out = nn.LayerNorm(d_model)
         self.head = nn.Linear(d_model, vocab_size_audio)
 
-    def forward(self, audio_tokens, styled_frames, styled_mask=None, ref_hidden=None, ref_mask=None):
+    def forward(self, audio_tokens, styled_frames, styled_mask=None, ref_hidden=None, ref_mask=None, num_quantizers=6):
         """
         Forward pass for teacher-forced training.
         
         Args:
             audio_tokens: (B, Q*T) or (B, Q, T) - codec tokens for teacher forcing
+                Layout must be Q-major: [q0_t0, q0_t1, ..., q0_T-1, q1_t0, ...]
             styled_frames: (B, T_frame, d_model) - style-conditioned frames from pipeline
                 Contains: content (from text) + style (from SMSD cross-attentions) + timing (from length regulation)
             styled_mask: (B, T_frame) bool - True=valid, False=padding
             ref_hidden: (B, T_ref, d_model) - voice prompt embeddings for timbre cloning
             ref_mask: (B, T_ref) bool - True=valid, False=padding
+            num_quantizers: number of quantizers (default 6 for FACodec)
         
         Returns:
             logits: (B, T_audio, vocab_size_audio) - predicted codec token logits
         """
         if audio_tokens.dim() == 3:
             # audio_tokens: (B, Q, T)
-            B, Q, T = audio_tokens.shape
-            audio_tokens = audio_tokens.reshape(B, Q * T)
-            quant_ids = torch.arange(Q, device=audio_tokens.device).repeat_interleave(T)
+            B, Q, T_per_q = audio_tokens.shape
+            T = Q * T_per_q
+            audio_tokens = audio_tokens.reshape(B, T)
+            quant_ids = torch.arange(Q, device=audio_tokens.device).repeat_interleave(T_per_q)
             quant_ids = quant_ids.unsqueeze(0).expand(B, -1)
         elif audio_tokens.dim() == 2:
             B, T = audio_tokens.shape
-            quant_ids = torch.zeros_like(audio_tokens)
+            # T = Q * T_per_q, so T_per_q = T // Q
+            Q = num_quantizers
+            T_per_q = T // Q
+            assert T == Q * T_per_q, f"Token length {T} must be divisible by num_quantizers {Q}"
+            # Q-major layout: [q0_t0, q0_t1, ..., q0_T-1, q1_t0, ...]
+            # quant_ids: [0,0,0,...(T_per_q times), 1,1,1,..., ...]
+            quant_ids = torch.arange(Q, device=audio_tokens.device).repeat_interleave(T_per_q)
+            quant_ids = quant_ids.unsqueeze(0).expand(B, -1)
         else:
             raise ValueError("audio_tokens must be (B, T) or (B, Q, T)")
         device = audio_tokens.device
@@ -244,6 +254,8 @@ class MambaTTSDecoder(nn.Module):
         styled_mask=None,
         ref_hidden=None,
         ref_mask=None,
+        num_frames: int = None,
+        num_quantizers: int = 6,
     ):
         """Generate logits for a single autoregressive step.
 
@@ -253,9 +265,11 @@ class MambaTTSDecoder(nn.Module):
             inference_params: InferenceParams object from create_inference_params().
                               Manages state internally across calls.
             step_index: int, absolute position index of this token (0-based).
-            styled_mask: optional (B, T_frame) boolean mask for styled_frames padding.
+            styled_mask: optional (B, T_frame) boolean mask for styled_frames (True=valid).
             ref_hidden: optional (B, T_ref, d_model) - voice prompt embeddings.
-            ref_mask: optional (B, T_ref) bool - mask for ref_hidden.
+            ref_mask: optional (B, T_ref) bool - mask for ref_hidden (True=valid).
+            num_frames: expected number of time frames (T). Required for Q-major layout.
+            num_quantizers: number of quantizers (default 6 for FACodec).
 
         Returns:
             logits: (B, 1, vocab_size_audio)
@@ -266,11 +280,24 @@ class MambaTTSDecoder(nn.Module):
         # Update sequence length in inference_params
         inference_params.seqlen_offset = step_index
 
-        # embed token and position
+        # Compute quantizer ID from step index
+        # Token layout is Q-major: [q0_t0, q0_t1, ..., q0_T-1, q1_t0, q1_t1, ..., q5_T-1]
+        # So steps 0 to T-1 are quantizer 0, steps T to 2T-1 are quantizer 1, etc.
+        # quant_id = step_index // num_frames
+        if num_frames is None:
+            raise ValueError(
+                "num_frames is required for decode_step to compute quantizer ID. "
+                "This should be frame_lengths[0].item() from the duration predictor."
+            )
+        quant_id = min(step_index // num_frames, num_quantizers - 1)
+
+        # embed token, position, and quantizer
         tok = self.token_embed(last_token)
         pos_id = torch.tensor([step_index], device=device)
         pos = self.pos_embed(pos_id)[None, :, :].expand(B_local, 1, -1)
-        x = tok + pos
+        quant_ids = torch.full((B_local, 1), quant_id, dtype=torch.long, device=device)
+        qemb = self.quant_embed(quant_ids)
+        x = tok + pos + qemb
 
         # Prepend reference embeddings to styled_frames for timbre conditioning
         conditioning_frames = styled_frames

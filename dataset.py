@@ -22,6 +22,9 @@ import torch
 from torch.utils.data import Dataset
 from tqdm import tqdm
 
+# Import PAD token for codec padding (separate from valid tokens 0-1023 and MASK 1024)
+from nar_decoder import PAD_TOKEN_ID
+
 
 class PreprocessedTTSDataset(Dataset):
     """
@@ -50,6 +53,8 @@ class PreprocessedTTSDataset(Dataset):
         cache_mfa_index: bool = True,
         sample_rate: int = 16000,
         cache_in_ram: bool = False,
+        max_samples: Optional[int] = None,
+        skip_nan_emotion: bool = True,
     ):
         """
         Args:
@@ -59,6 +64,9 @@ class PreprocessedTTSDataset(Dataset):
             cache_mfa_index: If True, build index of all TextGrid files for fast lookup
             sample_rate: Sample rate (for duration frame calculation)
             cache_in_ram: If True, load ALL tensors into RAM at startup (fast training, uses ~16GB RAM)
+            max_samples: If set, limit to first N valid samples (applied BEFORE RAM caching)
+            skip_nan_emotion: If True, skip samples with emotion='nan' (default True)
+                             This reduces dataset from ~289K to ~42K samples with actual emotions
         """
         self.processed_dir = Path(processed_dir)
         self.mfa_root = Path(mfa_root)
@@ -66,6 +74,7 @@ class PreprocessedTTSDataset(Dataset):
         self.sample_rate = sample_rate
         self.hop_size = 256  # FACodec hop size
         self.cache_in_ram = cache_in_ram
+        self.skip_nan_emotion = skip_nan_emotion
         
         # RAM cache dictionaries (populated if cache_in_ram=True)
         self._phoneme_cache: Dict[str, torch.Tensor] = {}
@@ -104,10 +113,18 @@ class PreprocessedTTSDataset(Dataset):
         print("Validating samples...")
         skipped_no_tensors = 0
         skipped_no_mfa = 0
+        skipped_nan_emotion = 0
         
         for idx, meta in enumerate(tqdm(self.all_metadata, desc="Validating")):
             item_name = meta['item_name']
             safe_name = self._safe_name(item_name)
+            
+            # Skip samples with nan emotion if requested (reduces ~289K -> ~42K samples)
+            if self.skip_nan_emotion:
+                emotion = meta.get('emotion', 'nan')
+                if emotion == 'nan' or (isinstance(emotion, float) and str(emotion) == 'nan'):
+                    skipped_nan_emotion += 1
+                    continue
             
             # Check if tensors exist
             codec_path = tensors_dir / f"{safe_name}_codec.pt"
@@ -134,6 +151,8 @@ class PreprocessedTTSDataset(Dataset):
         print(f"\nDataset Statistics:")
         print(f"  Total in metadata: {len(self.all_metadata)}")
         print(f"  Valid samples: {len(self.valid_indices)}")
+        if self.skip_nan_emotion:
+            print(f"  Skipped (nan emotion): {skipped_nan_emotion}")
         print(f"  Skipped (no tensors): {skipped_no_tensors}")
         print(f"  Skipped (no MFA): {skipped_no_mfa}")
         print(f"  Unique speakers: {len(self.speaker_map)}")
@@ -142,11 +161,25 @@ class PreprocessedTTSDataset(Dataset):
         assert len(self.valid_indices) > 0, (
             f"No valid samples found! "
             f"Total metadata: {len(self.all_metadata)}, "
+            f"Skipped (nan emotion): {skipped_nan_emotion}, "
             f"Skipped (no tensors): {skipped_no_tensors}, "
             f"Skipped (no MFA): {skipped_no_mfa}. "
             f"Check that processed_data/tensors/ contains tensor files and "
             f"VccmDataset/mfa_outputs/ contains TextGrid files."
         )
+        
+        # Limit samples BEFORE RAM caching (for quick pipeline testing)
+        if max_samples is not None and max_samples > 0 and max_samples < len(self.valid_indices):
+            print(f"\n  Limiting to {max_samples} samples (from {len(self.valid_indices)})")
+            self.valid_indices = self.valid_indices[:max_samples]
+            # Rebuild speaker_map with limited samples
+            self.speaker_map = {}
+            for idx in self.valid_indices:
+                meta = self.all_metadata[idx]
+                speaker = meta.get('speaker', 'unknown')
+                if speaker not in self.speaker_map:
+                    self.speaker_map[speaker] = []
+                self.speaker_map[speaker].append(idx)
         
         # Load all data into RAM if requested
         if self.cache_in_ram:
@@ -181,24 +214,30 @@ class PreprocessedTTSDataset(Dataset):
             if codec_path.exists():
                 self._codec_cache[safe_name] = torch.load(codec_path, weights_only=True)
         
-        # Pre-cache all durations from TextGrids
+        # Pre-cache all durations from preprocessed tensors (MFA-aligned, NO FALLBACK)
         if self.require_mfa:
-            print("Pre-caching MFA durations...")
+            print("Pre-caching durations from preprocessed tensors...")
+            loaded = 0
             for idx in tqdm(self.valid_indices, desc="Caching durations"):
                 meta = self.all_metadata[idx]
                 item_name = meta['item_name']
                 safe_name = self._safe_name(item_name)
-                tg_stem = self._item_name_to_textgrid_stem(item_name)
                 
-                if tg_stem in self.textgrid_index and safe_name not in self._duration_cache:
-                    phoneme_ids = self._phoneme_cache.get(safe_name)
-                    if phoneme_ids is not None:
-                        durations = self._load_durations_from_textgrid(
-                            self.textgrid_index[tg_stem],
-                            num_phonemes=len(phoneme_ids)
-                        )
-                        if durations is not None:
-                            self._duration_cache[safe_name] = durations
+                if safe_name in self._duration_cache:
+                    continue
+                
+                # Load from preprocessed tensor (MFA-aligned) - NO FALLBACK
+                dur_path = tensors_dir / f"{safe_name}_durations.pt"
+                if dur_path.exists():
+                    self._duration_cache[safe_name] = torch.load(dur_path, weights_only=True)
+                    loaded += 1
+                else:
+                    raise RuntimeError(
+                        f"Duration tensor not found: {dur_path}\n"
+                        f"Re-run preprocessing with MFA phonemes to generate duration tensors.\n"
+                        f"This is REQUIRED - there is no fallback."
+                    )
+            print(f"  Loaded {loaded} duration tensors")
         
         # Report memory usage
         import sys
@@ -333,22 +372,21 @@ class PreprocessedTTSDataset(Dataset):
             f"target_codec should be (T, 6), got {target_codec.shape}"
         assert target_codec.shape[0] > 0, f"target_codec has zero length for {item_name}"
         
-        # Load MFA durations from cache or disk
+        # Load durations from preprocessed tensor (MFA-aligned, NO FALLBACK)
         durations = None
         if self.cache_in_ram and safe_name in self._duration_cache:
             durations = self._duration_cache[safe_name]
         else:
-            tg_stem = self._item_name_to_textgrid_stem(item_name)
-            if tg_stem in self.textgrid_index:
-                durations = self._load_durations_from_textgrid(
-                    self.textgrid_index[tg_stem],
-                    num_phonemes=len(phoneme_ids)
-                )
-                assert durations is not None, f"Failed to load durations for {item_name}"
-            elif self.require_mfa:
+            # Try preprocessed duration tensor first (MFA-aligned, from preprocessing)
+            dur_path = tensors_dir / f"{safe_name}_durations.pt"
+            if dur_path.exists():
+                durations = torch.load(dur_path, weights_only=True)
+            else:
+                # NO SILENT FALLBACK - require preprocessed durations
                 raise RuntimeError(
-                    f"MFA durations required but not found for {item_name} (stem={tg_stem}). "
-                    f"This indicates a bug in dataset validation."
+                    f"Duration tensor not found: {dur_path}\n"
+                    f"Re-run preprocessing with MFA phonemes to generate duration tensors.\n"
+                    f"TextGrid fallback is disabled to ensure phoneme/duration alignment."
                 )
         
         # Get voice reference from same speaker (different utterance)
@@ -448,9 +486,13 @@ class PreprocessedTTSDataset(Dataset):
         
         max_ref_len = max(v.shape[0] for v in voice_codecs)
         num_quantizers = 6  # FACodec always has 6 quantizers
-        voice_codec_padded = torch.zeros(len(batch), max_ref_len, num_quantizers)
+        # Use PAD_TOKEN_ID (1025) instead of 0 - token 0 is a valid codec token!
+        voice_codec_padded = torch.full((len(batch), max_ref_len, num_quantizers), PAD_TOKEN_ID, dtype=torch.long)
+        # Track actual lengths for voice codec masking - True = VALID, False = PADDING
+        voice_codec_mask = torch.zeros(len(batch), max_ref_len, dtype=torch.bool)
         for i, v in enumerate(voice_codecs):
-            voice_codec_padded[i, :v.shape[0]] = v
+            voice_codec_padded[i, :v.shape[0]] = v.long()
+            voice_codec_mask[i, :v.shape[0]] = True  # Valid positions
         
         # Validate and pad target codec
         assert all(t.dim() == 2 for t in targets_list), "All target_codec must be 2D (T, 6)"
@@ -458,9 +500,13 @@ class PreprocessedTTSDataset(Dataset):
             f"All target_codec must have 6 quantizers, got: {[t.shape for t in targets_list]}"
         
         max_tgt_len = max(t.shape[0] for t in targets_list)
-        target_codec_padded = torch.zeros(len(batch), max_tgt_len, num_quantizers)
+        # Use PAD_TOKEN_ID (1025) instead of 0 - token 0 is a valid codec token!
+        target_codec_padded = torch.full((len(batch), max_tgt_len, num_quantizers), PAD_TOKEN_ID, dtype=torch.long)
+        # Track actual lengths for masking - True = VALID, False = PADDING
+        target_codec_mask = torch.zeros(len(batch), max_tgt_len, dtype=torch.bool)
         for i, t in enumerate(targets_list):
-            target_codec_padded[i, :t.shape[0]] = t
+            target_codec_padded[i, :t.shape[0]] = t.long()
+            target_codec_mask[i, :t.shape[0]] = True  # Valid positions
         
         collated_inputs = {
             'phoneme_ids': phoneme_ids_padded,
@@ -470,9 +516,165 @@ class PreprocessedTTSDataset(Dataset):
             'style_emb': style_embs,
             'durations': durations_padded,
             'voice_codec': voice_codec_padded,
+            'voice_codec_mask': voice_codec_mask,  # True = valid, False = padding
+            'target_codec_mask': target_codec_mask,  # True = valid, False = padding
         }
         
         return collated_inputs, target_codec_padded
+
+
+# =============================================================================
+# Frame-Based Batch Sampler (per ControlSpeech paper Section E)
+# =============================================================================
+# "ControlSpeech is trained on VccmDataset using 8 NVIDIA A100 40G GPUs with 
+#  each batch accommodating 3500 frames of the discrete codec."
+# =============================================================================
+
+class FrameBatchSampler:
+    """
+    Frame-based batch sampler as used in ControlSpeech.
+    
+    Instead of fixed number of samples per batch, this sampler creates batches
+    with a fixed total number of FRAMES. This eliminates padding waste and
+    ensures consistent GPU utilization.
+    
+    Args:
+        frame_lengths: List of frame counts for each sample
+        max_frames_per_batch: Maximum total frames per batch (default: 3500 per ControlSpeech)
+        shuffle: Whether to shuffle batches each epoch
+        drop_last: Whether to drop the last incomplete batch
+    """
+    
+    def __init__(
+        self,
+        frame_lengths: list,
+        max_frames_per_batch: int = 3500,
+        shuffle: bool = True,
+        drop_last: bool = False,
+    ):
+        self.frame_lengths = frame_lengths
+        self.max_frames_per_batch = max_frames_per_batch
+        self.shuffle = shuffle
+        self.drop_last = drop_last
+        
+        # Sort indices by frame length for efficient packing
+        self.sorted_indices = sorted(range(len(frame_lengths)), key=lambda i: frame_lengths[i])
+        
+        # Pre-compute batches
+        self.batches = self._create_batches()
+        
+        print(f"[FrameBatchSampler] Created {len(self.batches)} batches "
+              f"(max {max_frames_per_batch} frames/batch, {len(frame_lengths)} samples)")
+    
+    def _create_batches(self):
+        """Create batches by greedily packing samples up to max_frames."""
+        batches = []
+        current_batch = []
+        current_frames = 0
+        
+        for idx in self.sorted_indices:
+            sample_frames = self.frame_lengths[idx]
+            
+            # Skip samples that are too long (> max_frames alone)
+            if sample_frames > self.max_frames_per_batch:
+                continue
+            
+            # If adding this sample would exceed limit, start new batch
+            if current_frames + sample_frames > self.max_frames_per_batch and current_batch:
+                batches.append(current_batch)
+                current_batch = []
+                current_frames = 0
+            
+            current_batch.append(idx)
+            current_frames += sample_frames
+        
+        # Don't forget the last batch
+        if current_batch and (not self.drop_last or len(current_batch) > 1):
+            batches.append(current_batch)
+        
+        return batches
+    
+    def __iter__(self):
+        if self.shuffle:
+            # Shuffle batch order (not sample order within batch)
+            import random
+            batch_order = list(range(len(self.batches)))
+            random.shuffle(batch_order)
+            for batch_idx in batch_order:
+                yield self.batches[batch_idx]
+        else:
+            for batch in self.batches:
+                yield batch
+    
+    def __len__(self):
+        return len(self.batches)
+
+
+def create_frame_dataloader(
+    dataset: PreprocessedTTSDataset,
+    max_frames_per_batch: int = 3500,
+    shuffle: bool = True,
+    num_workers: int = 4,
+    pin_memory: bool = True,
+):
+    """
+    Create a DataLoader with frame-based batching (per ControlSpeech).
+    
+    Args:
+        dataset: PreprocessedTTSDataset or Subset instance
+        max_frames_per_batch: Max total frames per batch (3500 per paper)
+        shuffle: Whether to shuffle batches
+        num_workers: Number of data loading workers
+        pin_memory: Whether to pin memory for GPU transfer
+    
+    Returns:
+        DataLoader with frame-based batching
+    """
+    from torch.utils.data import DataLoader, Subset
+    
+    # Handle Subset (from random_split) vs raw dataset
+    if isinstance(dataset, Subset):
+        base_dataset = dataset.dataset
+        subset_indices = dataset.indices
+    else:
+        base_dataset = dataset
+        subset_indices = list(range(len(dataset)))
+    
+    # Get frame lengths for all samples in this subset
+    print(f"[FrameDataLoader] Computing frame lengths for {len(subset_indices)} samples...")
+    frame_lengths = []
+    for local_idx, global_idx in enumerate(subset_indices):
+        meta = base_dataset.all_metadata[base_dataset.valid_indices[global_idx]]
+        safe_name = base_dataset._safe_name(meta['item_name'])
+        
+        # Try cache first, then disk
+        if base_dataset.cache_in_ram and safe_name in base_dataset._codec_cache:
+            codec = base_dataset._codec_cache[safe_name]
+        else:
+            tensors_dir = base_dataset.processed_dir / "tensors"
+            codec_path = tensors_dir / f"{safe_name}_codec.pt"
+            codec = torch.load(codec_path, weights_only=True)
+        
+        frame_lengths.append(codec.shape[0])  # (T, 6) -> T frames
+    
+    # Create frame-based sampler
+    sampler = FrameBatchSampler(
+        frame_lengths=frame_lengths,
+        max_frames_per_batch=max_frames_per_batch,
+        shuffle=shuffle,
+    )
+    
+    # Create DataLoader with batch_sampler
+    # Use base_dataset's collate_fn (Subset doesn't have it)
+    loader = DataLoader(
+        dataset,
+        batch_sampler=sampler,
+        collate_fn=base_dataset.collate_fn,
+        num_workers=num_workers,
+        pin_memory=pin_memory,
+    )
+    
+    return loader
 
 
 # Keep old class for backwards compatibility

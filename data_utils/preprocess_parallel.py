@@ -29,6 +29,7 @@ Alternative (slower - using tarball):
         --io_workers 4
 """
 
+import gc
 import csv
 import json
 import tarfile
@@ -45,10 +46,158 @@ from tqdm import tqdm
 # Text processing imports (lightweight, can be imported in workers)
 from .text_processor import TxtProcessor, BertModel
 from .audio_encoder import FACodecEncoder
+from style_extractor import StyleExtractor
 
 
 # =============================================================================
-# CPU-bound text processing (runs in separate processes)
+# MFA phoneme extraction (per ControlSpeech paper - use MFA phonemes directly)
+# =============================================================================
+
+def extract_mfa_phonemes_and_durations(
+    tg_path: Path,
+    phoneme_to_idx: dict,
+    sample_rate: int = 16000,
+    hop_size: int = 256,
+) -> Optional[Tuple[List[str], List[int], List[float]]]:
+    """
+    Extract phonemes and durations directly from MFA TextGrid.
+    
+    Per ControlSpeech paper: phonemes come from MFA alignment, ensuring
+    perfect alignment between phoneme sequence and duration sequence.
+    
+    Args:
+        tg_path: Path to MFA TextGrid file
+        phoneme_to_idx: Phoneme vocabulary mapping
+        sample_rate: Audio sample rate
+        hop_size: FACodec hop size for frame calculation
+    
+    Returns:
+        (phonemes, phoneme_ids, durations) or None on error
+        - phonemes: List of phoneme strings (IPA)
+        - phoneme_ids: List of phoneme indices
+        - durations: List of durations in frames
+    """
+    from textgrid import TextGrid
+    
+    try:
+        tg = TextGrid.fromFile(str(tg_path))
+    except Exception:
+        return None
+    
+    # Find phone tier
+    phone_tier = None
+    for tier in tg:
+        if tier.name.lower() in ['phones', 'phone', 'phonemes']:
+            phone_tier = tier
+            break
+    
+    if phone_tier is None:
+        phone_tier = tg[1] if len(tg) > 1 else tg[0]
+    
+    if phone_tier is None or len(phone_tier) == 0:
+        return None
+    
+    phonemes = []
+    phoneme_ids = []
+    durations = []
+    
+    unk_idx = phoneme_to_idx.get('<UNK>', phoneme_to_idx.get('<PAD>', 0))
+    sil_idx = phoneme_to_idx.get('<SIL>', unk_idx)
+    
+    for interval in phone_tier:
+        ph = interval.mark.strip()
+        dur_sec = interval.maxTime - interval.minTime
+        dur_frames = max(1, int(dur_sec * sample_rate / hop_size))
+        
+        if ph == '' or ph == 'sil' or ph == 'sp':
+            # Silence - use <SIL> token
+            phonemes.append('<SIL>')
+            phoneme_ids.append(sil_idx)
+        else:
+            phonemes.append(ph)
+            phoneme_ids.append(phoneme_to_idx.get(ph, unk_idx))
+        
+        durations.append(dur_frames)
+    
+    return phonemes, phoneme_ids, durations
+
+
+def process_mfa_parallel(
+    rows: List[dict],
+    mfa_index: Dict[str, Path],
+    phoneme_to_idx: dict,
+    num_workers: int = None,
+    name_column: str = 'item_name',
+    sample_rate: int = 16000,
+    hop_size: int = 256,
+) -> List[Optional[dict]]:
+    """
+    Extract phonemes and durations from MFA TextGrids in parallel.
+    
+    Per ControlSpeech paper: use MFA phonemes directly (not G2P).
+    This ensures phoneme count = duration count (perfect alignment).
+    
+    Args:
+        rows: List of CSV row dictionaries
+        mfa_index: Dict mapping TextGrid stems to paths
+        phoneme_to_idx: Phoneme vocabulary mapping
+        num_workers: Number of threads
+        name_column: Name of item name column in CSV
+        sample_rate: Audio sample rate
+        hop_size: FACodec hop size
+    
+    Returns:
+        List of processed data (same order as input rows)
+    """
+    num_workers = num_workers or max(1, cpu_count() - 1)
+    results = [None] * len(rows)
+    
+    def item_name_to_stem(item_name: str) -> str:
+        """Convert item_name to TextGrid stem."""
+        parts = item_name.replace('/', '-').replace('\\', '-').split('-')
+        return parts[-1]
+    
+    def process_single(args):
+        idx, row = args
+        item_name = row[name_column]
+        text = row.get('txt', '')
+        stem = item_name_to_stem(item_name)
+        
+        if stem not in mfa_index:
+            return idx, None
+        
+        result = extract_mfa_phonemes_and_durations(
+            mfa_index[stem], phoneme_to_idx, sample_rate, hop_size
+        )
+        
+        if result is None:
+            return idx, None
+        
+        phonemes, phoneme_ids, durations = result
+        
+        return idx, {
+            'item_name': item_name,
+            'text': text,
+            'phonemes': phonemes,
+            'phoneme_ids': phoneme_ids,
+            'phoneme_str': ' '.join(phonemes),
+            'durations': durations,  # NEW: durations aligned with phonemes
+        }
+    
+    work_items = [(i, row) for i, row in enumerate(rows)]
+    
+    with ThreadPoolExecutor(max_workers=num_workers) as executor:
+        futures = [executor.submit(process_single, item) for item in work_items]
+        
+        for future in tqdm(as_completed(futures), total=len(futures), desc="MFA extraction"):
+            idx, result = future.result()
+            results[idx] = result
+    
+    return results
+
+
+# =============================================================================
+# Legacy G2P text processing (kept for reference, but NOT USED)
 # =============================================================================
 
 def _init_text_processor():
@@ -60,6 +209,8 @@ def _init_text_processor():
 def _process_single_text(args: Tuple[int, str, str, dict]) -> Tuple[int, Optional[dict]]:
     """
     Process a single text sample in worker process.
+    
+    NOTE: This is the OLD G2P approach. Use process_mfa_parallel instead.
     
     Args:
         args: (index, item_name, text, phoneme_to_idx_dict)
@@ -102,15 +253,7 @@ def process_text_parallel(
     """
     Process text to phonemes in parallel using multiprocessing.
     
-    Args:
-        rows: List of CSV row dictionaries
-        phoneme_to_idx: Phoneme vocabulary mapping
-        num_workers: Number of worker processes (default: CPU count - 1)
-        text_column: Name of text column in CSV
-        name_column: Name of item name column in CSV
-    
-    Returns:
-        List of processed text data (same order as input rows)
+    NOTE: This is the OLD G2P approach. Use process_mfa_parallel instead.
     """
     num_workers = num_workers or max(1, cpu_count() - 1)
     
@@ -196,6 +339,17 @@ class BatchedAudioEncoder:
         self.device = device
         self.num_load_workers = num_load_workers
         
+        # Style Extractor (Conv+LSTM per ControlSpeech paper Appendix F)
+        # Takes Ys tokens (Q0-Q3) and produces 512-dim global style vector
+        self.style_extractor = StyleExtractor(
+            vocab_size=1024,           # FACodec codebook size
+            num_style_quantizers=4,    # Ys = Q0-Q3 (prosody + residual)
+            embed_dim=128,
+            hidden_dim=512,
+            style_dim=512,
+        ).to(device)
+        self.style_extractor.eval()  # Always in eval mode for preprocessing
+        
         # Import here to avoid issues in worker processes
         import io
         import soundfile as sf
@@ -274,8 +428,12 @@ class BatchedAudioEncoder:
             codec_results: dict mapping global_idx -> codec array (T, 6)
             style_results: dict mapping global_idx -> style embedding (512,)
             
-        Per ControlSpeech paper, the ground truth style vector comes from
-        FACodec's speaker embedding, projected from 256 to 512 dimensions.
+        Per ControlSpeech paper (Section 3.3, 3.4, Appendix F):
+        - Style codec Ys = prosody + acoustic/residual (Q0-Q3)
+        - The ground truth style vector Y's comes from Style Extractor(Ys)
+        - Style Extractor = Conv+LSTM from FACodec that produces 512-dim global vector
+        
+        We extract style by mean-pooling the quantized Ys embeddings from FACodec.
         """
         codec_results = {}
         style_results = {}
@@ -294,13 +452,42 @@ class BatchedAudioEncoder:
                     pad_len = enc.shape[2] - prosody.shape[2]
                     prosody = torch.nn.functional.pad(prosody, (0, pad_len))
             
-            vq_pos_emb, vq_id, _, quantized, spk_embs = self.encoder.fa_decoder(
+            # Get quantized embeddings and token indices
+            # quantized_buf = [prosody_emb, content_emb, residual_emb]
+            vq_pos_emb, vq_id, _, quantized_buf, spk_embs = self.encoder.fa_decoder(
                 enc, prosody, eval_vq=False, vq=True
             )
             
-            # Project speaker embeddings from 256 to 512 (as per ControlSpeech paper)
-            # This is the ground truth style vector for SMSD training
-            spk_embs_projected = self.encoder.style_projection(spk_embs)  # (B, 256) -> (B, 512)
+            # ============================================================================
+            # STYLE EXTRACTION (per ControlSpeech paper Appendix F)
+            # ============================================================================
+            # "The Style Extractor is a module comprising both convolutional and 
+            # LSTM networks from FACodec and outputs a 512-dimensional global 
+            # ground truth style vector."
+            #
+            # Ys (style tokens) = prosody (Q0) + residual (Q3-Q5) = first 4 quantizers
+            # vq_id shape: (6, B, T) - all 6 quantizer token IDs
+            # We extract Q0-Q3 and pass through StyleExtractor (Conv+LSTM)
+            # ============================================================================
+            
+            # Extract Ys tokens: Q0 (prosody) + Q3-Q5 (residual) 
+            # FACodec V2 ordering: Q0=prosody, Q1-Q2=content, Q3-Q5=residual
+            # For style, we want prosody + residual = Q0, Q3, Q4, Q5
+            # But StyleExtractor expects 4 quantizers, so we use Q0, Q3, Q4, Q5
+            B = vq_id.shape[1]
+            T = vq_id.shape[2]
+            
+            # Ys tokens: concatenate prosody (Q0) with residual (Q3-Q5)
+            # Shape: (B, T, 4)
+            ys_tokens = torch.stack([
+                vq_id[0],   # Q0 - prosody
+                vq_id[3],   # Q3 - residual 1
+                vq_id[4],   # Q4 - residual 2
+                vq_id[5],   # Q5 - residual 3
+            ], dim=-1)  # (B, T, 4)
+            
+            # Pass through StyleExtractor (Conv + LSTM + mean pool + projection)
+            ys_global = self.style_extractor(ys_tokens)  # (B, 512)
             
             # Process each sample in batch
             # FACodec V2 ordering: prosody(1) + content(2) + residual(3) = 6 quantizers
@@ -333,8 +520,8 @@ class BatchedAudioEncoder:
                     # (6, 1, T) -> (1, T, 6) -> (T, 6)
                     codec_results[global_idx] = codec.permute(1, 2, 0).squeeze(0).cpu().numpy()
                     
-                    # FACodec speaker embedding projected to 512-dim (ground truth for SMSD)
-                    style_results[global_idx] = spk_embs_projected[j].cpu().numpy()
+                    # Style embedding from Ys quantized (per ControlSpeech paper)
+                    style_results[global_idx] = ys_global[j].cpu().numpy()
                 except Exception:
                     continue
         
@@ -388,6 +575,101 @@ class BatchedAudioEncoder:
                     style_results[global_idx] = style
         
         return codec_results, style_results
+    
+    def predecode_all_audio(
+        self,
+        audio_items: List[Tuple[str, bytes]],
+        sr: int = 16000,
+        num_workers: int = 8,
+    ) -> List[Optional[torch.Tensor]]:
+        """
+        Pre-decode ALL audio bytes to tensors in parallel.
+        
+        This eliminates CPU blocking during GPU encoding by doing all
+        decoding/resampling upfront. RAM usage ~= num_samples * avg_audio_len * 4 bytes.
+        
+        Args:
+            audio_items: List of (path, audio_bytes) tuples
+            sr: Target sample rate
+            num_workers: Number of parallel workers
+            
+        Returns:
+            List of audio tensors (or None for failed samples)
+        """
+        results = [None] * len(audio_items)
+        
+        # Build args for parallel processing
+        load_args = [
+            (i, path, audio_bytes, sr) 
+            for i, (path, audio_bytes) in enumerate(audio_items)
+        ]
+        
+        with ThreadPoolExecutor(max_workers=num_workers) as executor:
+            futures = [executor.submit(self._load_single_audio, args) for args in load_args]
+            
+            for future in tqdm(as_completed(futures), total=len(futures), desc="Decoding audio"):
+                idx, audio = future.result()
+                results[idx] = audio
+        
+        # Report stats
+        valid = sum(1 for r in results if r is not None)
+        print(f"       Pre-decoded {valid}/{len(results)} audio samples to RAM")
+        
+        return results
+    
+    def encode_batch_from_tensors(
+        self,
+        audio_tensors: List[Optional[torch.Tensor]],
+        batch_size: int = 64,
+    ) -> Tuple[List[Optional[np.ndarray]], List[Optional[np.ndarray]]]:
+        """
+        Encode pre-decoded audio tensors. GPU-only, no CPU blocking.
+        
+        Args:
+            audio_tensors: List of audio tensors (already decoded, resampled)
+            batch_size: GPU batch size
+            
+        Returns:
+            codec_results: List of codec arrays (T, 6) or None
+            style_results: List of style embeddings (512,) or None
+        """
+        codec_results = [None] * len(audio_tensors)
+        style_results = [None] * len(audio_tensors)
+        num_batches = (len(audio_tensors) + batch_size - 1) // batch_size
+        
+        for batch_num in tqdm(range(num_batches), desc="GPU encoding"):
+            i = batch_num * batch_size
+            batch_tensors = audio_tensors[i:i + batch_size]
+            
+            # Collect valid tensors for this batch
+            valid_tensors = []
+            valid_indices = []
+            for j, t in enumerate(batch_tensors):
+                if t is not None:
+                    valid_tensors.append(t)
+                    valid_indices.append(i + j)
+            
+            if not valid_tensors:
+                continue
+            
+            # Pad to same length and batch
+            max_len = max(t.shape[0] for t in valid_tensors)
+            padded = [
+                torch.nn.functional.pad(t, (0, max_len - t.shape[0]))
+                for t in valid_tensors
+            ]
+            audio_batch = torch.stack(padded, dim=0).unsqueeze(1).to(self.device)  # (B, 1, T)
+            
+            # GPU encode
+            batch_codec, batch_style = self._encode_on_gpu(audio_batch, valid_indices)
+            
+            # Store results
+            for global_idx, codec in batch_codec.items():
+                codec_results[global_idx] = codec
+            for global_idx, style in batch_style.items():
+                style_results[global_idx] = style
+        
+        return codec_results, style_results
 
 
 # =============================================================================
@@ -406,7 +688,7 @@ class AsyncTensorWriter:
         """Write a single tensor to disk."""
         torch.save(tensor, path)
     
-    def submit(self, item_name: str, phoneme_ids: list, style_emb: np.ndarray, audio: np.ndarray):
+    def submit(self, item_name: str, phoneme_ids: list, style_emb: np.ndarray, audio: np.ndarray, durations: list = None):
         """Submit tensors for async writing."""
         safe_name = item_name.replace('/', '_').replace(' ', '_')
         tensors_dir = self.output_dir / "tensors"
@@ -429,6 +711,13 @@ class AsyncTensorWriter:
             self.futures.append(
                 self.executor.submit(self._write_tensor, audio_tensor, tensors_dir / f"{safe_name}_codec.pt")
             )
+        
+        # Durations (NEW: save MFA-aligned durations)
+        if durations is not None:
+            dur_tensor = torch.tensor(durations, dtype=torch.float)
+            self.futures.append(
+                self.executor.submit(self._write_tensor, dur_tensor, tensors_dir / f"{safe_name}_durations.pt")
+            )
     
     def wait(self):
         """Wait for all pending writes to complete."""
@@ -449,10 +738,13 @@ class AsyncTensorWriter:
 class ParallelDatasetPreprocessor:
     """
     Parallel preprocessor with optimized pipeline:
-    1. Text processing in parallel (multiprocessing)
-    2. Audio extraction from tarball (can be parallelized)
+    1. Extract phonemes + durations from MFA TextGrids (per ControlSpeech paper)
+    2. Audio extraction from tarball/directory
     3. Batched GPU inference for style and audio encoding
     4. Async file writes
+    
+    Per ControlSpeech paper: phonemes come directly from MFA alignment,
+    ensuring perfect alignment between phoneme sequence and duration sequence.
     """
     
     def __init__(
@@ -460,6 +752,7 @@ class ParallelDatasetPreprocessor:
         output_dir: str,
         tarball_paths: Union[str, List[str]] = None,
         audio_dir: str = None,
+        mfa_root: str = "VccmDataset/mfa_outputs",
         device: str = "cuda" if torch.cuda.is_available() else "cpu",
         sample_rate: int = 16000,
         debug: bool = False,
@@ -478,6 +771,7 @@ class ParallelDatasetPreprocessor:
         self.num_cpu_workers = num_cpu_workers or max(1, cpu_count() - 2)
         self.gpu_batch_size = gpu_batch_size
         self.io_workers = io_workers
+        self.hop_size = 256  # FACodec hop size
         
         # Load phoneme vocabulary
         vocab_path = Path(phoneme_vocab_path)
@@ -489,6 +783,19 @@ class ParallelDatasetPreprocessor:
             self.phoneme_vocab = json.load(f)
         self.phoneme_to_idx = {ph: idx for idx, ph in enumerate(self.phoneme_vocab)}
         print(f"Loaded phoneme vocabulary ({len(self.phoneme_vocab)} tokens)")
+        
+        # Build MFA TextGrid index (per ControlSpeech: use MFA phonemes directly)
+        self.mfa_root = Path(mfa_root)
+        self.mfa_index: Dict[str, Path] = {}
+        if self.mfa_root.exists():
+            print(f"Building MFA TextGrid index from {self.mfa_root}...")
+            for tg_path in tqdm(self.mfa_root.rglob("*.TextGrid"), desc="Indexing MFA"):
+                stem = tg_path.stem
+                if stem not in self.mfa_index:
+                    self.mfa_index[stem] = tg_path
+            print(f"  Indexed {len(self.mfa_index)} TextGrid files")
+        else:
+            print(f"WARNING: MFA root not found at {self.mfa_root}")
         
         # Audio source: either directory or tarball(s)
         self.audio_dir = Path(audio_dir) if audio_dir else None
@@ -656,8 +963,8 @@ class ParallelDatasetPreprocessor:
         4. Batch audio encoding + style extraction (GPU) - FACodec provides both
         5. Async write to disk
         
-        NOTE: Style embeddings come from FACodec speaker embeddings (projected to 512-dim),
-        NOT from BERT. Per ControlSpeech paper, these are the ground truth style vectors
+        NOTE: Style embeddings come from Ys quantized (prosody + residual mean pooled),
+        per ControlSpeech paper Section 3.3-3.4. These are the ground truth style vectors
         for training the SMSD module. SMSD uses its own BERT internally during training.
         """
         print(f"\n{'='*60}")
@@ -673,31 +980,46 @@ class ParallelDatasetPreprocessor:
             rows = rows[:10]
         print(f"  {len(rows)} rows to process")
         
-        # Stage 2: Parallel text processing
-        print(f"\n[2/5] Text processing ({self.num_cpu_workers} workers)...")
-        text_results = process_text_parallel(
-            rows, self.phoneme_to_idx, num_workers=self.num_cpu_workers
+        # Stage 2: Extract phonemes + durations from MFA (per ControlSpeech paper)
+        # Use MFA phonemes directly - ensures phoneme count = duration count
+        print(f"\n[2/6] MFA phoneme extraction ({self.num_cpu_workers} workers)...")
+        print(f"       Using MFA phonemes (not G2P) for perfect duration alignment")
+        text_results = process_mfa_parallel(
+            rows, self.mfa_index, self.phoneme_to_idx,
+            num_workers=self.num_cpu_workers,
+            sample_rate=self.sample_rate,
+            hop_size=self.hop_size,
         )
         
         # Stage 3: Extract audio bytes
-        print("\n[3/5] Extracting audio from tarball...")
+        print("\n[3/6] Extracting audio from tarball...")
         audio_items = []  # (path, bytes)
         for row in tqdm(rows, desc="Audio extraction"):
             path = self.item_name_to_path(row['item_name'])
             audio_bytes = self.extract_audio_bytes(path)
             audio_items.append((path, audio_bytes))
         
-        # Stage 4: Batch audio encoding + style extraction (FACodec provides both)
-        # Per ControlSpeech paper: style embeddings are FACodec speaker embeddings
-        # projected from 256 to 512 dimensions - ground truth for SMSD training
-        print(f"\n[4/5] Encoding audio + extracting style (batch_size={self.gpu_batch_size})...")
-        print("       Style embeddings: FACodec speaker embedding (512-dim)")
-        audio_codes, style_embeddings = self.audio_encoder.encode_batch(
-            audio_items, batch_size=self.gpu_batch_size, sr=self.sample_rate
+        # Stage 4: Pre-decode ALL audio to RAM tensors (parallel CPU)
+        # This eliminates CPU blocking during GPU encoding
+        print(f"\n[4/6] Pre-decoding audio to RAM ({self.num_cpu_workers} workers)...")
+        audio_tensors = self.audio_encoder.predecode_all_audio(
+            audio_items, sr=self.sample_rate, num_workers=self.num_cpu_workers
         )
+        del audio_items  # Free memory
+        gc.collect()
         
-        # Stage 5: Async write to disk
-        print(f"\n[5/5] Writing to disk ({self.io_workers} I/O workers)...")
+        # Stage 5: Batch audio encoding + style extraction (FACodec provides both)
+        # Per ControlSpeech paper: Style = Ys quantized (prosody + residual), mean pooled
+        print(f"\n[5/6] Encoding audio + extracting style (batch_size={self.gpu_batch_size})...")
+        print("       Style embeddings: Ys quantized (prosody + residual) -> 512-dim")
+        audio_codes, style_embeddings = self.audio_encoder.encode_batch_from_tensors(
+            audio_tensors, batch_size=self.gpu_batch_size
+        )
+        del audio_tensors  # Free memory
+        gc.collect()
+        
+        # Stage 6: Async write to disk
+        print(f"\n[6/6] Writing to disk ({self.io_workers} I/O workers)...")
         writer = AsyncTensorWriter(self.output_dir, max_workers=self.io_workers)
         all_metadata = []
         processed = 0
@@ -708,17 +1030,21 @@ class ParallelDatasetPreprocessor:
             style_emb = style_embeddings[i]
             audio_data = audio_codes[i]
             
-            # Need all three: text, style (from FACodec), and audio codec
+            # Need all three: text (with MFA durations), style, and audio codec
             if text_data is None or audio_data is None or style_emb is None:
                 skipped += 1
                 continue
             
-            # Submit for async write
+            # Get MFA-aligned durations (NEW: from MFA extraction)
+            durations = text_data.get('durations', None)
+            
+            # Submit for async write (now includes durations)
             writer.submit(
                 row['item_name'],
                 text_data['phoneme_ids'],
-                style_emb,  # FACodec speaker embedding (512-dim), NOT BERT
-                audio_data
+                style_emb,  # Style embedding (512-dim)
+                audio_data,
+                durations,  # NEW: MFA-aligned durations
             )
             
             # Accumulate metadata
@@ -727,7 +1053,7 @@ class ParallelDatasetPreprocessor:
                 'text': row['txt'],
                 'phonemes': text_data['phonemes'],
                 'phoneme_str': text_data['phoneme_str'],
-                'ph2word': text_data['ph2word'],
+                'durations': durations,  # NEW: save durations in metadata too
                 'style_prompt': row['style_prompt'],
                 'emotion': row.get('emotion', ''),
                 'gender': row.get('gender', ''),
@@ -761,6 +1087,7 @@ def preprocess_dataset_parallel(
     output_dir: str,
     tarball_paths: Union[str, List[str]] = None,
     audio_dir: str = None,
+    mfa_root: str = "VccmDataset/mfa_outputs",
     device: str = None,
     sample_rate: int = 16000,
     debug: bool = False,
@@ -776,6 +1103,7 @@ def preprocess_dataset_parallel(
         output_dir=output_dir,
         tarball_paths=tarball_paths,
         audio_dir=audio_dir,
+        mfa_root=mfa_root,
         device=device,
         sample_rate=sample_rate,
         debug=debug,
@@ -796,6 +1124,8 @@ if __name__ == '__main__':
     parser.add_argument("--tarball", type=str, nargs='+', default=None,
                         help="Tarball(s) containing audio files (slower, use --audio_dir if available)")
     parser.add_argument("--phoneme_vocab_path", type=str, default=".")
+    parser.add_argument("--mfa_root", type=str, default="VccmDataset/mfa_outputs",
+                        help="Path to MFA TextGrid outputs (per ControlSpeech: use MFA phonemes)")
     parser.add_argument("--sample_rate", type=int, default=16000)
     parser.add_argument("--device", type=str, default=None)
     parser.add_argument("--debug", action='store_true')
@@ -821,6 +1151,7 @@ if __name__ == '__main__':
         output_dir=args.output_dir,
         audio_dir=args.audio_dir,
         tarball_paths=tarball_paths if tarball_paths else None,
+        mfa_root=args.mfa_root,
         device=args.device,
         sample_rate=args.sample_rate,
         debug=args.debug,

@@ -3,20 +3,11 @@ channels:
   - pytorch
   - conda-forge
   - defaults
-
 dependencies:
   - python=3.10
-
-  # --- PyTorch ---
   - pytorch=2.5.1
-  - torchvision=0.20.1
   - torchaudio=2.5.1
-
-  # --- CUDA (ADDED, required for A100 / RTX) ---
-  - pytorch-cuda=12.1
-  - cuda-toolkit=12.1
-
-  # --- Core ---
+  - torchvision=0.20.1
   - numpy=2.2.5
   - einops=0.8.1
   - filelock=3.20.0
@@ -28,6 +19,7 @@ dependencies:
   - nltk=3.9.2
   - packaging=25.0
   - pillow=12.0.0
+  - pip
   - pyyaml=6.0.3
   - regex=2025.9.1
   - requests=2.32.5
@@ -37,9 +29,6 @@ dependencies:
   - tqdm=4.67.1
   - transformers=4.39.3
   - typing-extensions=4.15.0
-
-  - pip
-
   - pip:
       - attrs==25.4.0
       - audioread==3.1.0
@@ -61,5 +50,3 @@ dependencies:
       - soxr==1.0.0
       - termcolor==3.2.0
       - unidecode==1.4.0
-      - textgrid
-      - mamba-ssm
